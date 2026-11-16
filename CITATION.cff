@@ -1,0 +1,13 @@
+cff-version: 1.2.0
+title: "Learning to Schedule Equality Saturation for E-Graph-Based Compiler Optimization"
+message: "Learned in-loop scheduler for equality saturation."
+type: software
+repository-code: "https://github.com/a-sadr/Rondo"
+license: MIT
+version: "1.0.0"
+date-released: "2026-11-16"
+keywords:
+  - equality saturation
+  - e-graphs
+  - compiler optimization
+  - reinforcement learning
