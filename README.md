@@ -113,31 +113,99 @@ Ablations use the same trainer.
 
 ## Using another domain
 
-A domain is a rule list, a cost the e-graph can extract, and a program sampler. The policy sees only `EqSatEnv.obs_dim`.
+A domain is a rule list, a cost the e-graph can extract, and a program sampler. `train()` always builds the built-in rules and draws programs from `rondo.programs.sample_train`. A new domain uses `EqSatEnv(rules=...)`, `collect_episode_records`, and `run_policy` directly.
 
 ```python
+import numpy as np
+import torch
+
 from rondo.config import TrainConfig
 from rondo.egraph import Pattern, Rule
 from rondo.env import EqSatEnv
-from rondo.ppo import train
+from rondo.evaluate import run_policy
+from rondo.policy import ActorCritic
+from rondo.ppo import _batch_advantages, _ppo_update, collect_episode_records
+from rondo.programs import Program
+from rondo.syntax import Add, Sub, Var
 
+a, b, c = Pattern.var("?a"), Pattern.var("?b"), Pattern.var("?c")
 rules = [
     Rule(
-        "my-assoc",
+        "assoc-add",
         "associativity",
-        Pattern.op_pat("Add", Pattern.op_pat("Add", Pattern.var("?a"), Pattern.var("?b")), Pattern.var("?c")),
-        Pattern.op_pat("Add", Pattern.var("?a"), Pattern.op_pat("Add", Pattern.var("?b"), Pattern.var("?c"))),
+        Pattern.op_pat("Add", Pattern.op_pat("Add", a, b), c),
+        Pattern.op_pat("Add", a, Pattern.op_pat("Add", b, c)),
+    ),
+    Rule(
+        "reassoc",
+        "reassoc",
+        Pattern.op_pat("Sub", Pattern.op_pat("Add", a, b), c),
+        Pattern.op_pat("Add", b, Pattern.op_pat("Sub", a, c)),
+    ),
+    Rule(
+        "cancel",
+        "cancellation",
+        Pattern.op_pat("Sub", a, a),
+        Pattern.const(0.0),
     ),
 ]
-env = EqSatEnv(rules=rules, k_extract=4)
-cfg = TrainConfig()  # Nmax=2**20, 4.2e6 steps
-# train() samples rondo.programs.sample_train. Point that function at another
-# distribution, or call rondo.ppo.collect_episode_records on episodes you build.
+
+
+def sample_workload(ident: str) -> Program:
+    term = Sub(Add(Var("L"), Var("s")), Var("L"))
+    samples = {
+        "L": np.full(4, 2.0**40),
+        "s": np.array([1.0, 3.0, 5.0, 7.0]),
+    }
+    return Program(ident, term, samples, "custom", "custom")
+
+
+cfg = TrainConfig(
+    total_steps=32,
+    workers=2,
+    hidden=64,
+    tmax=8,
+    nmax=512,
+    n_samples=4,
+    k_extract=1,
+    minibatch=8,
+)
+env = EqSatEnv(rules=rules, k_extract=cfg.k_extract)
+policy = ActorCritic(env.obs_dim, hidden=cfg.hidden)
+optimizer = torch.optim.Adam(policy.parameters(), lr=cfg.lr)
+lam = 0.0
+steps = 0
+while steps < cfg.total_steps:
+    episodes = []
+    violations = []
+    for i in range(cfg.workers):
+        rows = collect_episode_records(env, policy, sample_workload(f"train-{steps}-{i}"), cfg)
+        if not rows:
+            continue
+        episodes.append(rows)
+        steps += len(rows)
+        violations.append(1.0 if env.violated else 0.0)
+    if not episodes:
+        continue
+    lam = max(0.0, lam + cfg.lr_lambda * (float(np.mean(violations)) - cfg.d))
+    pack = _batch_advantages(episodes, cfg, lam)
+    if len(pack) >= 4:
+        _ppo_update(policy, optimizer, pack, cfg)
+
+policy.eval()
+result = run_policy(
+    policy,
+    sample_workload("heldout"),
+    cfg.nmax,
+    cfg.tmax,
+    env_kwargs={"rules": rules, "k_extract": cfg.k_extract},
+)
+print(result.violated, result.gain, result.final_term)
 ```
 
 `TrainConfig.objective` is `lagrangian`, `folded`, or `penalty`. `drop_identity` and `drop_matches` drop those parts of the observation. `EGraph.add_term`, `apply_rules`, and `extract` are the engine operations a new scheduler calls.
 
-`TrainConfig(nmax=..., tmax=...)` changes the budget or the horizon. Counts in the observation are divided by N_max and costs by C_0, so a trained policy can be evaluated at another budget through `rondo.evaluate.run_policy`.
+`TrainConfig(nmax=..., tmax=...)` changes the budget or the horizon. Counts in the observation are divided by N_max and costs by C_0, so the same policy can be evaluated at another budget by passing that budget to `run_policy`.
 
 ## Code map
 
